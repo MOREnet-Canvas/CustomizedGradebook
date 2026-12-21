@@ -188,14 +188,29 @@ function saveSettings(courseId, assignmentId, settings) {
 }
 
 /**
- * Calculate grade from rubric assessment
+ * Extract numeric criterion points from a REST `rubric_assessment` hash
+ * ({ [criterionId]: { points, rating_id, comments } }).
+ * Criteria with no rating selected (points null/undefined — possible with Enhanced
+ * Rubrics deselect, comments-only saves, or free-form comment rubrics) are dropped.
+ * @param {Object} rubricAssessment
+ * @returns {number[]}
  */
-function calculateGrade(rubricAssessment, method) {
-    const points = Object.values(rubricAssessment)
-        .map(criterion => criterion.points)
-        .filter(p => typeof p === 'number' && !isNaN(p));
+export function getScoredPoints(rubricAssessment) {
+    return Object.values(rubricAssessment || {})
+        .map(criterion => criterion?.points)
+        .filter(p => typeof p === 'number' && Number.isFinite(p));
+}
 
-    if (points.length === 0) return 0;
+/**
+ * Calculate grade from rubric assessment.
+ * Returns null when no criterion has numeric points, so callers never write a 0
+ * for an assessment that was saved without any ratings.
+ * @returns {number|null}
+ */
+export function calculateGrade(rubricAssessment, method) {
+    const points = getScoredPoints(rubricAssessment);
+
+    if (points.length === 0) return null;
 
     if (method === 'min') return Math.min(...points);
     if (method === 'max') return Math.max(...points);
@@ -486,6 +501,11 @@ async function handleRubricSubmitInternal(courseId, assignmentId, studentId, api
         logger.trace('[ScoreSync] Fingerprint updated for context');
 
         const score = calculateGrade(submission.rubric_assessment, settings.method);
+        if (score === null) {
+            logger.warn('[ScoreSync] SKIPPED - Rubric assessment has no rated criteria (no numeric points); not writing a grade');
+            metrics.skipped++;
+            return;
+        }
         logger.info(`[ScoreSync] Calculated score: ${score} (method: ${settings.method})`);
 
         logger.trace('[ScoreSync] Submitting grade to Canvas API...');
@@ -549,29 +569,39 @@ async function handleRubricSubmit(courseId, assignmentId, studentId, apiClient) 
  * @param {string} bodyText - Request body text
  * @returns {Object} { isRubric: boolean, type: 'graphql'|'rest'|null }
  */
-function isRubricSubmission(url, method, bodyText) {
-    if (method !== 'POST') return { isRubric: false, type: null };
+export function isRubricSubmission(url, method, bodyText) {
+    method = String(method || '').toUpperCase();
+    url = String(url || '');
+    bodyText = typeof bodyText === 'string' ? bodyText : '';
 
-    // Enhanced SpeedGrader: GraphQL API
-    if (url.includes('/api/graphql')) {
-        // Match SaveRubricAssessment mutation patterns
-        // Canvas uses operation names like "SpeedGrader_SaveRubricAssessment"
-        // This matches mutations but excludes queries like "SpeedGrader_RubricAssessmentsQuery"
+    // Enhanced SpeedGrader: GraphQL API (always POST)
+    if (method === 'POST' && url.includes('/api/graphql')) {
+        // Canvas's GraphQL schema field is `saveRubricAssessment` (Mutations::SaveRubricAssessment).
+        // Match by operation name (e.g. "SpeedGrader_SaveRubricAssessment"), by mutation name,
+        // or by the field invocation itself, so a renamed operation still matches.
+        // Excludes queries like "SpeedGrader_RubricAssessmentsQuery".
         const isSaveMutation =
             /"operationName"\s*:\s*"[^"]*SaveRubricAssessment[^"]*"/i.test(bodyText) ||
-            /mutation\s+\w*SaveRubricAssessment/i.test(bodyText);
+            /mutation\s+\w*SaveRubricAssessment/i.test(bodyText) ||
+            /\bmutation\b[\s\S]*\bsaveRubricAssessment\s*\(/.test(bodyText);
 
         if (isSaveMutation) {
             return { isRubric: true, type: 'graphql' };
         }
     }
 
-    // Classic SpeedGrader: REST API
-    // Pattern: /courses/{courseId}/rubric_associations/{rubricAssociationId}/assessments
-    const restApiPattern = /\/courses\/\d+\/rubric_associations\/\d+\/assessments/;
-    if (restApiPattern.test(url)) {
-        logger.trace('[ScoreSync] Matched Classic SpeedGrader REST API pattern');
-        return { isRubric: true, type: 'rest' };
+    // REST rubric assessment save. Covers:
+    //  - Classic SpeedGrader, legacy AND Enhanced Rubrics tray: POST ENV.update_rubric_assessment_url
+    //    = /courses/:id/rubric_associations/:id/assessments (verified in canvas-lms speed_grader.tsx)
+    //  - Public API: /api/v1/courses/:id/rubric_associations/:id/rubric_assessments[/:id]
+    //  - PUT updates of an existing assessment on either route
+    // IDs may be shard-prefixed ("123~456").
+    if (method === 'POST' || method === 'PUT') {
+        const restApiPattern = /\/courses\/\d+(?:~\d+)?\/rubric_associations\/\d+(?:~\d+)?\/(?:rubric_)?assessments(?:\/|\?|$)/;
+        if (restApiPattern.test(url)) {
+            logger.trace('[ScoreSync] Matched REST rubric assessment pattern');
+            return { isRubric: true, type: 'rest' };
+        }
     }
 
     return { isRubric: false, type: null };
@@ -586,6 +616,10 @@ function isRubricSubmission(url, method, bodyText) {
 async function extractRequestBody(input, init) {
     if (typeof init?.body === 'string') {
         return init.body;
+    }
+
+    if (typeof URLSearchParams !== 'undefined' && init?.body instanceof URLSearchParams) {
+        return init.body.toString();
     }
 
     if (input instanceof Request) {
@@ -637,7 +671,7 @@ function hookFetch() {
         }
 
         // Detect rubric submissions (both GraphQL and REST API)
-        if (res.ok && method === 'POST') {
+        if (res.ok && (method === 'POST' || method === 'PUT')) {
             const bodyText = await extractRequestBody(input, init);
             const detection = isRubricSubmission(url, method, bodyText);
 
@@ -699,7 +733,7 @@ function hookXMLHttpRequest() {
     // Hook send() to detect rubric submissions
     XMLHttpRequest.prototype.send = function(body) {
         const callId = ++xhrCallCount;
-        const method = this._cg_method;
+        const method = String(this._cg_method || '').toUpperCase();
         const url = this._cg_url;
         const xhr = this;
 
@@ -709,8 +743,8 @@ function hookXMLHttpRequest() {
         }
 
         // Detect rubric submissions
-        if (method === 'POST' && url) {
-            const detection = isRubricSubmission(url, method, body || '');
+        if ((method === 'POST' || method === 'PUT') && url) {
+            const detection = isRubricSubmission(url, method, typeof body === 'string' ? body : '');
 
             if (detection.isRubric) {
                 // Add load event listener to wait for successful response
