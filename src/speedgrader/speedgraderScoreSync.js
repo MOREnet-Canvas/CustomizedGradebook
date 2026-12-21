@@ -60,13 +60,31 @@ const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
 ).set;
 
 /**
- * Parse SpeedGrader URL to extract IDs
+ * Read the student ID from the legacy SpeedGrader hash, e.g. `#{"student_id":"123"}`.
+ * @param {string} hash - window.location.hash
+ * @returns {string|null}
+ */
+function parseStudentIdFromHash(hash) {
+    if (!hash || hash.length < 2) return null;
+    try {
+        const decoded = decodeURIComponent(hash.slice(1));
+        const match = decoded.match(/"student_id"\s*:\s*"?(\d+)/);
+        return match ? match[1] : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Parse SpeedGrader URL to extract IDs.
+ * The student ID comes from `?student_id=` or, as a fallback, the legacy JSON hash.
  *
+ * @param {Location|{pathname:string, search:string, hash?:string}} [loc=window.location]
  * @returns {Object} { courseId, assignmentId, studentId }
  */
-function parseSpeedGraderUrl() {
-    const path = window.location.pathname;
-    const params = new URLSearchParams(window.location.search);
+export function parseSpeedGraderUrl(loc = window.location) {
+    const path = loc.pathname;
+    const params = new URLSearchParams(loc.search);
 
     const courseIdMatch = path.match(/\/courses\/(\d+)\//);
     const courseId = courseIdMatch ? courseIdMatch[1] : null;
@@ -76,13 +94,17 @@ function parseSpeedGraderUrl() {
     const studentIdRaw = params.get('student_id');
 
     const assignmentId = assignmentIdRaw ? assignmentIdRaw.match(/^\d+/)?.[0] || null : null;
-    const studentId = studentIdRaw ? studentIdRaw.match(/^\d+/)?.[0] || null : null;
+    const studentId = (studentIdRaw ? studentIdRaw.match(/^\d+/)?.[0] || null : null)
+        || parseStudentIdFromHash(loc.hash);
 
     return { courseId, assignmentId, studentId };
 }
 
 /**
- * Parse SpeedGrader URL with retry logic (Suggestion #20)
+ * Parse SpeedGrader URL with retry logic (Suggestion #20).
+ * Only courseId + assignmentId are required: SpeedGrader often opens without a
+ * student in the URL and adds it later, and each rubric save re-parses the URL
+ * for the current student anyway.
  * @param {number} maxAttempts - Maximum number of parse attempts
  * @param {number} delayMs - Delay between attempts
  * @returns {Promise<Object>} { courseId, assignmentId, studentId }
@@ -93,7 +115,7 @@ async function parseSpeedGraderUrlWithRetry(maxAttempts = TIMING_CONSTANTS.URL_P
 
         logger.trace(`[ScoreSync] Parse attempt ${attempt}/${maxAttempts} - courseId: ${parsed.courseId}, assignmentId: ${parsed.assignmentId}, studentId: ${parsed.studentId}`);
 
-        if (parsed.courseId && parsed.assignmentId && parsed.studentId) {
+        if (parsed.courseId && parsed.assignmentId) {
             return parsed;
         }
 
@@ -912,7 +934,8 @@ export async function initSpeedGraderAutoGrade() {
     // Use URL parsing with retry helper (Suggestion #20)
     const { courseId, assignmentId, studentId } = await parseSpeedGraderUrlWithRetry();
 
-    if (!courseId || !assignmentId || !studentId) {
+    // studentId is not required here — it is re-read from the URL on each rubric save.
+    if (!courseId || !assignmentId) {
         logger.error('[ScoreSync] FAILED - Missing required IDs after retries:', { courseId, assignmentId, studentId });
         logger.error('[ScoreSync] Full URL:', window.location.href);
         logger.error('[ScoreSync] Query params:', window.location.search);

@@ -10,7 +10,7 @@ vi.mock('../utils/logger.js', () => ({
     logger: { trace: vi.fn(), debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }));
 
-import { isRubricSubmission, calculateGrade, getScoredPoints } from './speedgraderScoreSync.js';
+import { isRubricSubmission, calculateGrade, getScoredPoints, parseSpeedGraderUrl } from './speedgraderScoreSync.js';
 
 describe('isRubricSubmission — REST', () => {
     test('classic SpeedGrader (legacy + Enhanced Rubrics tray) POST to update_rubric_assessment_url', () => {
@@ -96,5 +96,22 @@ describe('calculateGrade', () => {
 
     test('keeps a genuine 0 rating', () => {
         expect(calculateGrade({ _1: { points: 0 }, _2: { points: 3 } }, 'min')).toBe(0);
+    });
+});
+
+describe('parseSpeedGraderUrl', () => {
+    const loc = (search, hash = '') => ({ pathname: '/courses/40053/gradebook/speed_grader', search, hash });
+
+    test('reads course, assignment and student from the query string', () => {
+        expect(parseSpeedGraderUrl(loc('?assignment_id=77&student_id=12'))).toEqual({ courseId: '40053', assignmentId: '77', studentId: '12' });
+    });
+
+    test('SpeedGrader opened without a student still yields course + assignment', () => {
+        expect(parseSpeedGraderUrl(loc('?assignment_id=77'))).toEqual({ courseId: '40053', assignmentId: '77', studentId: null });
+    });
+
+    test('falls back to the legacy JSON hash for the student', () => {
+        const hash = '#' + encodeURIComponent('{"student_id":"345"}');
+        expect(parseSpeedGraderUrl(loc('?assignment_id=77', hash)).studentId).toBe('345');
     });
 });
